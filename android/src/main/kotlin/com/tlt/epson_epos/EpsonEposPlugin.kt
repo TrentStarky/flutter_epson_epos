@@ -1,45 +1,34 @@
 package com.tlt.epson_epos
 
-import android.app.Activity
-import androidx.annotation.NonNull
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.Log
-import com.epson.epos2.Log as PrintLog;
-import com.google.gson.Gson
-import com.epson.epos2.Epos2Exception;
-import com.epson.epos2.discovery.Discovery;
-import com.epson.epos2.discovery.DiscoveryListener;
-import com.epson.epos2.discovery.DeviceInfo;
-import com.epson.epos2.discovery.FilterOption;
-import com.epson.epos2.printer.Printer;
-import com.epson.epos2.printer.PrinterStatusInfo;
+import com.epson.epos2.Epos2CallbackCode
+import com.epson.epos2.Epos2Exception
+import com.epson.epos2.Log as PrintLog
+import com.epson.epos2.discovery.DeviceInfo
+import com.epson.epos2.discovery.Discovery
+import com.epson.epos2.discovery.DiscoveryListener
+import com.epson.epos2.discovery.FilterOption
+import com.epson.epos2.printer.Printer
 import com.epson.epos2.printer.PrinterSettingListener
-import com.epson.epos2.printer.ReceiveListener
-
+import com.epson.epos2.printer.PrinterStatusInfo
+import com.google.gson.Gson
 import io.flutter.embedding.engine.plugins.FlutterPlugin
-import io.flutter.embedding.engine.plugins.activity.ActivityAware
-import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import java.lang.Exception
-import kotlin.collections.ArrayList
-import android.util.Base64
-
-import java.lang.StringBuilder
-
-
-interface JSONConvertable {
-  fun toJSON(): String = Gson().toJson(this)
-}
-
-//inline fun <reified T : JSONConvertable> String.toObject(): T = Gson().fromJson(this, T::class.java)
-
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class EpsonEposPrinterInfo(
   var ipAddress: String? = null,
@@ -48,650 +37,428 @@ class EpsonEposPrinterInfo(
   var model: String? = null,
   var type: String? = null,
   var printType: String? = null,
-  var target: String? =null
-) : JSONConvertable
+  var target: String? = null
+)
 
+/** Response shape shared with the Dart side (`EpsonPrinterResponse`). Sent as a JSON string. */
 data class EpsonEposPrinterResult(
   var type: String,
   var success: Boolean,
   var message: String? = null,
   var content: Any? = null
-) : JSONConvertable
+) {
+  fun toJSON(): String = Gson().toJson(this)
+}
 
 /** EpsonEposPlugin */
-class EpsonEposPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
-  /// The MethodChannel that will the communication between Flutter and native Android
-  ///
-  /// This local reference serves to register the plugin with the Flutter Engine and unregister it
-  /// when the Flutter Engine is detached from the Activity
+class EpsonEposPlugin : FlutterPlugin, MethodCallHandler {
   private lateinit var channel: MethodChannel
-  private var logTag: String = "Epson_ePOS"
   private lateinit var context: Context
-  private lateinit var activity: Activity
-  private var mPrinter: Printer? = null
-  private var mTarget: String? = null
-  private var printers: MutableList<EpsonEposPrinterInfo> = ArrayList()
 
-  override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-    activity = binding.activity;
-  }
+  /** All printer I/O runs here, one job at a time, so jobs never share a connection. */
+  private var printerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+  private val mainHandler = Handler(Looper.getMainLooper())
 
-  override fun onDetachedFromActivityForConfigChanges() {
+  // Discovery state: only touched on the main thread, except `discovered` (synchronized).
+  private val discovered = LinkedHashMap<String, EpsonEposPrinterInfo>()
+  private var pendingDiscovery: PendingDiscovery? = null
 
-  }
+  private class PendingDiscovery(val type: String, val result: Result, val finish: Runnable)
 
-  override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-
-  }
-
-  override fun onDetachedFromActivity() {
-
-  }
-
-  override fun onAttachedToEngine(@NonNull flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
-    channel = MethodChannel(flutterPluginBinding.binaryMessenger, "epson_epos")
+  override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+    context = binding.applicationContext
+    channel = MethodChannel(binding.binaryMessenger, "epson_epos")
     channel.setMethodCallHandler(this)
-    context = flutterPluginBinding.applicationContext
-    PrintLog.setLogSettings(
-      context,
-      PrintLog.PERIOD_TEMPORARY,
-      PrintLog.OUTPUT_STORAGE,
-      null,
-      0,
-      1,
-      PrintLog.LOGLEVEL_LOW
-    );
+    if (printerExecutor.isShutdown) printerExecutor = Executors.newSingleThreadExecutor()
+    configureSdkLogging()
   }
 
-  override fun onMethodCall(@NonNull call: MethodCall, @NonNull rawResult: Result) {
-    val result = MethodResultWrapper(rawResult)
-    Thread(MethodRunner(call, result)).start()
-  }
-
-  override fun onDetachedFromEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
+  override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     channel.setMethodCallHandler(null)
+    finishDiscovery()
+    printerExecutor.shutdown()
   }
 
-  inner class MethodRunner(call: MethodCall, result: Result) : Runnable, ReceiveListener {
-    private val call: MethodCall = call
-    private val result: Result = result
-
-
-    override fun onPtrReceive(p0: Printer?, p1: Int, p2: PrinterStatusInfo?, p3: String?) {
-      Log.d(logTag, "${p0?.status} p2 $p2 p3 $p3")
-      disconnectPrinter()
-    }
-
-    override fun run() {
-      Log.d(logTag, "Method Called: ${call.method}")
-      when (call.method) {
-        "onDiscovery" -> {
-          onDiscovery(call, result)
-        }
-        "onPrint" -> {
-          onPrint(call, result)
-        }
-        "onGetPrinterInfo" -> {
-          onGetPrinterInfo(call, result)
-        }
-        "isPrinterConnected" -> {
-          isPrinterConnected(call, result)
-        }
-        "getPrinterSetting" -> {
-          getPrinterSetting(call, result)
-        }
-        "setPrinterSetting" -> {
-          setPrinterSetting(call, result)
-        }
-        "onCancelDiscovery" -> {
-          onCancelDiscovery(call, result)
-        }
-        else -> {
-          Log.d(logTag, "Method: ${call.method} is not supported yet")
-          result.notImplemented()
-        }
-      }
-    }
-  }
-
-  class MethodResultWrapper(methodResult: Result) : Result {
-
-    private val methodResult: Result = methodResult
-    private val handler: Handler = Handler(Looper.getMainLooper())
-
-    override fun success(result: Any?) {
-      handler.post { methodResult.success(result) }
-    }
-
-    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
-      handler.post { methodResult.error(errorCode, errorMessage, errorDetails) }
-    }
-
-    override fun notImplemented() {
-      handler.post { methodResult.notImplemented() }
-    }
-  }
-
-  /**
-   * Stop discovery printer
-   */
-  private fun stopDiscovery() {
+  /** SDK logging to storage only in debuggable builds; disabled in release. */
+  private fun configureSdkLogging() {
+    val debuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     try {
-      Discovery.stop()
-    } catch (e: Epos2Exception) {
-      if (e.errorStatus != Epos2Exception.ERR_PROCESSING) {
-
-      }
+      PrintLog.setLogSettings(
+        context,
+        PrintLog.PERIOD_TEMPORARY,
+        if (debuggable) PrintLog.OUTPUT_STORAGE else PrintLog.OUTPUT_DISABLE,
+        null,
+        0,
+        1,
+        PrintLog.LOGLEVEL_LOW
+      )
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not configure ePOS SDK logging", e)
     }
   }
 
-  /**
-   * Discovery printers
-   */
-  private fun onDiscovery(@NonNull call: MethodCall, @NonNull result: Result) {
-    val printType: String = call.argument<String>("type") as String
-    Log.d(logTag, "onDiscovery type: $printType")
-    when (printType) {
-      "TCP" -> {
-        onDiscoveryTCP(call, result)
+  override fun onMethodCall(call: MethodCall, rawResult: Result) {
+    val result = SingleReplyResult(rawResult)
+    Log.d(TAG, "Method called: ${call.method}")
+    when (call.method) {
+      "onDiscovery" -> onDiscovery(call, result)
+      "onCancelDiscovery" -> onCancelDiscovery(result)
+      "onPrint" -> printerExecutor.execute { guarded("onPrint", result) { onPrint(call, result) } }
+      "getPrinterSetting" -> printerExecutor.execute {
+        guarded("getPrinterSetting", result) { getPrinterSetting(call, result) }
       }
-
-      "BT" -> {
-        onDiscoveryBT(call, result)
-      }
-
-      "USB" -> {
-        onDiscoveryUSB(call, result)
+      "setPrinterSetting" -> printerExecutor.execute {
+        guarded("setPrinterSetting", result) { setPrinterSetting(call, result) }
       }
       else -> result.notImplemented()
     }
   }
 
-  /**
-   * Discovery Printers via TCP/IP
-   */
-  private fun onDiscoveryTCP(@NonNull call: MethodCall, @NonNull result: Result) {
-    printers.clear()
-    var filter = FilterOption()
-    filter.portType = Discovery.PORTTYPE_TCP
-    var resp = EpsonEposPrinterResult("onDiscoveryTCP", false)
+  /** Last-resort catch so an unexpected exception still replies instead of hanging the Dart Future. */
+  private fun guarded(type: String, result: Result, block: () -> Unit) {
     try {
-      Discovery.start(context, filter, mDiscoveryListener)
-      Handler(Looper.getMainLooper()).postDelayed({
-        resp.success = true
-        resp.message = "Successfully!"
-        resp.content = printers
-        result.success(resp.toJSON())
-        stopDiscovery()
-      }, 7000)
-    } catch (e: Exception) {
-      Log.e("OnDiscoveryTCP", "Start not working ${call.method}");
-      e.printStackTrace()
-      resp.success = false
-      resp.message = "Error while search printer"
-      result.success(resp.toJSON())
+      block()
+    } catch (e: Throwable) {
+      Log.e(TAG, "$type failed", e)
+      result.success(EpsonEposPrinterResult(type, false, e.message ?: e.toString()).toJSON())
     }
   }
 
-  /**
-   * Discovery Printers via Bluetooth
-   */
-  private fun onDiscoveryBT(@NonNull call: MethodCall, @NonNull result: Result) {
-    printers.clear()
-    var filter = FilterOption()
-    filter.deviceType = Discovery.TYPE_PRINTER
-    filter.epsonFilter = Discovery.FILTER_NAME
-    var resp = EpsonEposPrinterResult("onDiscoveryBT", false)
-    try {
-      Discovery.start(context, filter, mDiscoveryListener)
-      Handler(Looper.getMainLooper()).postDelayed({
-        resp.success = true
-        resp.message = "Successfully!"
-        resp.content = printers
-        result.success(resp.toJSON())
-        stopDiscovery()
-      }, 7000)
-    } catch (e: Exception) {
-      Log.e("OnDiscoveryBT", "Start not working ${call.method}");
-      e.printStackTrace()
-      resp.success = false
-      resp.message = "Error while search printer"
-      result.success(resp.toJSON())
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Discovery
+  // ---------------------------------------------------------------------------
 
-  /**
-   * Discovery Printers via TCP/IP
-   */
-  private fun onDiscoveryUSB(@NonNull call: MethodCall, @NonNull result: Result) {
-    printers.clear()
-    var filter = FilterOption()
-    filter.portType = Discovery.PORTTYPE_USB
-    var resp = EpsonEposPrinterResult("onDiscoveryUSB", false)
-    try {
-      Discovery.start(context, filter, mDiscoveryListener)
-      Handler(Looper.getMainLooper()).postDelayed({
-        resp.success = true
-        resp.message = "Successfully!"
-        resp.content = printers
-        result.success(resp.toJSON())
-        stopDiscovery()
-      }, 1000)
-    } catch (e: Exception) {
-      Log.e("OnDiscoveryTCP", "Start not working ${call.method}");
-      e.printStackTrace()
-      resp.success = false
-      resp.message = "Error while search printer"
-      result.success(resp.toJSON())
-    }
-  }
-
-  private fun onCancelDiscovery(@NonNull call: MethodCall, @NonNull result: Result) {
-    stopDiscovery()
-    var resp = EpsonEposPrinterResult("onCancelDiscovery", true)
-    result.success(resp.toJSON())
-  }
-
-  private fun onGetPrinterInfo(@NonNull call: MethodCall, @NonNull result: Result) {
-    Log.d(logTag, "onGetPrinterInfo $call $result")
-  }
-
-  private fun isPrinterConnected(@NonNull call: MethodCall, @NonNull result: Result) {
-    Log.d(logTag, "isPrinterConnected $call $result")
-  }
-
-  private fun getPrinterSetting(@NonNull call: MethodCall, @NonNull result: Result) {
-    Log.d(logTag, "getPrinterSetting $call $result")
-
-    val type: String = call.argument<String>("type") as String
-    val series: String = call.argument<String>("series") as String
-    val target: String = call.argument<String>("target") as String
-
-    var resp = EpsonEposPrinterResult("onPrint${type}", false)
-    try {
-      if (!connectPrinter(target, series)) {
-        resp.success = false
-        resp.message = printerStatusError()//"Can not connect to the printer."
-        result.success(resp.toJSON())
-        mPrinter!!.clearCommandBuffer()
-      } else {
-        if (mPrinter != null) {
-          mPrinter!!.clearCommandBuffer()
-        }
-      }
-    } catch (e: Exception) {
-      e.printStackTrace()
-      resp.success = false
-      resp.message = printerStatusError()
-      result.success(resp.toJSON())
-    }
-  }
-
-  private fun setPrinterSetting(@NonNull call: MethodCall, @NonNull result: Result) {
-    Log.d(logTag, "setPrinterSetting $call $result")
-
-    val type: String = call.argument<String>("type") as String
-    val series: String = call.argument<String>("series") as String
-    val target: String = call.argument<String>("target") as String
-
-    val paperWidth: Int? = call.argument<String>("paper_width") as? Int
-    val printDensity: Int? = call.argument<String>("print_density") as? Int
-    val printSpeed: Int? = call.argument<String>("print_speed") as? Int
-
-    var resp = EpsonEposPrinterResult("onPrint${type}", false)
-    try {
-      if (!connectPrinter(target, series)) {
-        resp.success = false
-        resp.message = printerStatusError()//"Can not connect to the printer."
-        result.success(resp.toJSON())
-        mPrinter!!.clearCommandBuffer()
-      } else {
-        val settingList = HashMap<Int, Int>()
-        settingList[Printer.SETTING_PRINTSPEED] = printSpeed ?: Printer.PARAM_DEFAULT
-        settingList[Printer.SETTING_PRINTDENSITY] = printDensity ?: Printer.PARAM_DEFAULT
-        var pw = 80
-        if (paperWidth != null) {
-          pw = if (paperWidth != 80 || paperWidth != 58 || paperWidth != 60) {
-            80
-          } else {
-            paperWidth
-          }
-        }
-        settingList[Printer.SETTING_PAPERWIDTH] = pw
-        try {
-          mPrinter!!.setPrinterSetting(Printer.PARAM_DEFAULT, settingList, mPrinterSettingListener)
-        } catch (ex: Exception) {
-          Log.e(logTag, "sendData Error", ex)
-          ex.printStackTrace()
-          resp.success = false
-          resp.message = printerStatusError()
-          result.success(resp.toJSON())
-        } finally {
-          disconnectPrinter()
-        }
-
-      }
-    } catch (e: Exception) {
-      e.printStackTrace()
-      resp.success = false
-      resp.message = printerStatusError()
-      result.success(resp.toJSON())
-    }
-  }
-
-  /**
-   * Print
-   */
-  private fun onPrint(@NonNull call: MethodCall, @NonNull result: Result) {
-    val type: String = call.argument<String>("type") as String
-    val series: String = call.argument<String>("series") as String
-    val target: String = call.argument<String>("target") as String
-
-    val commands: ArrayList<Map<String, Any>> =
-      call.argument<ArrayList<Map<String, Any>>>("commands") as ArrayList<Map<String, Any>>
-    var resp = EpsonEposPrinterResult("onPrint${type}", false)
-    try {
-      if (!connectPrinter(target, series)) {
-        resp.success = false
-        resp.message = "Can not connect to the printer."
-        result.success(resp.toJSON())
-        Log.e("logTag", "Cannot ConnectPrinter $resp")
-        if (mPrinter != null) {
-          mPrinter!!.clearCommandBuffer()
-        }
-      } else {
-        commands.forEach {
-          onGenerateCommand(it)
-        }
-        try {
-          val statusInfo: PrinterStatusInfo? = mPrinter!!.status;
-          Log.d(
-            logTag,
-            "Printing $target $series Connection: ${statusInfo?.connection} online: ${statusInfo?.online} cover: ${statusInfo?.coverOpen} Paper: ${statusInfo?.paper} ErrorSt: ${statusInfo?.errorStatus} Battery Level: ${statusInfo?.batteryLevel}"
-          )
-          mPrinter!!.sendData(Printer.PARAM_DEFAULT)
-          Log.d(logTag, "Printed $target $series")
-
-          resp.success = true
-          resp.message = "Printed $target $series"
-          Log.d(logTag, resp.toJSON())
-          result.success(resp.toJSON());
-        } catch (ex: Epos2Exception) {
-          ex.printStackTrace()
-          Log.e(logTag, "sendData Error" + ex.errorStatus, ex)
-          disconnectPrinter()
-        }
-      }
-    } catch (e: Exception) {
-      e.printStackTrace()
-      resp.success = false
-      resp.message = printerStatusError()
-      result.success(resp.toJSON())
-    }
-  }
-
-  /// FUNCTIONS
-
-  private val mDiscoveryListener = DiscoveryListener { deviceInfo ->
-    Log.d(logTag, "Found: ${deviceInfo?.deviceName}")
-    if (deviceInfo?.deviceName != null && deviceInfo?.deviceName != "") {
-      var printer = EpsonEposPrinterInfo(deviceInfo.ipAddress,  deviceInfo.bdAddress , deviceInfo.macAddress,  deviceInfo.deviceName , deviceInfo.deviceType.toString(), deviceInfo.deviceType.toString()  , deviceInfo.target)
-      var printerIndex = printers.indexOfFirst { e -> e.ipAddress == deviceInfo.ipAddress }
-      if (printerIndex > -1) {
-        printers[printerIndex] = printer
-      } else {
-        printers.add(printer)
+  private fun onDiscovery(call: MethodCall, result: Result) {
+    val printType = call.argument<String>("type") ?: "ALL"
+    val portType = when (printType) {
+      "TCP" -> Discovery.PORTTYPE_TCP
+      "BT" -> Discovery.PORTTYPE_BLUETOOTH
+      "USB" -> Discovery.PORTTYPE_USB
+      "ALL" -> Discovery.PORTTYPE_ALL
+      else -> {
+        result.success(EpsonEposPrinterResult("onDiscovery", false, "Unknown port type: $printType").toJSON())
+        return
       }
     }
-  }
+    val timeoutMs = (call.argument<Number>("timeout")?.toLong())
+      ?: if (printType == "USB") 1000L else 7000L
 
-  private val mPrinterSettingListener = object : PrinterSettingListener {
-    override fun onGetPrinterSetting(p0: Int, p1: Int, p2: Int) {
-      Log.e("logTag", "onGetPrinterSetting type: $p0 $p1 $p2")
-    }
+    mainHandler.post {
+      // Only one discovery can run at a time: finish any earlier one with what it found so far.
+      finishDiscovery()
+      synchronized(discovered) { discovered.clear() }
 
-    override fun onSetPrinterSetting(p0: Int) {
-      Log.e("logTag", "onSetPrinterSetting Code: $p0")
-    }
-  }
-
-  private fun connectPrinter(target: String, series: String): Boolean {
-    var printCons = getPrinterConstant(series)
-    if (mPrinter == null || mTarget != target) {
-      mPrinter = Printer(printCons, 0, context)
-      mTarget = target
-    }
-    Log.d(logTag, "Connect Printer w $series constant: $printCons via $target")
-    try {
-      val status: PrinterStatusInfo? = mPrinter!!.status;
-      if (status?.online != Printer.TRUE) {
-        mPrinter!!.connect(target, Printer.PARAM_DEFAULT)
+      val filter = FilterOption().apply {
+        this.portType = portType
+        deviceType = Discovery.TYPE_PRINTER
+        if (printType == "BT") epsonFilter = Discovery.FILTER_NAME
       }
-      mPrinter!!.clearCommandBuffer()
-    } catch (e: Epos2Exception) {
-      disconnectPrinter()
-      Log.e(logTag, "Connect Error ${e.errorStatus}", e)
-      return false
-    }
-    return true
-  }
-
-  private fun disconnectPrinter() {
-    if (mPrinter == null) {
-      Log.d(logTag, "disconnectPrinter mPrinter null")
-      return
-    }
-    while (true) {
+      val type = "onDiscovery$printType"
       try {
-        mPrinter!!.disconnect()
-        mPrinter = null
-        mTarget = null
-        break
+        stopDiscoverySdk()
+        Discovery.start(context, filter, discoveryListener)
       } catch (e: Exception) {
-        Log.e(logTag, "disconnectPrinter Error ${e?.message}", e)
-        mPrinter!!.clearCommandBuffer()
-        throw e
+        Log.e(TAG, "Discovery.start failed", e)
+        val msg = if (e is Epos2Exception) "Error while searching for printers (${errorName(e.errorStatus)})"
+        else "Error while searching for printers: ${e.message}"
+        result.success(EpsonEposPrinterResult(type, false, msg).toJSON())
+        return@post
       }
+      val finish = Runnable { finishDiscovery() }
+      pendingDiscovery = PendingDiscovery(type, result, finish)
+      mainHandler.postDelayed(finish, timeoutMs)
     }
-    mPrinter!!.clearCommandBuffer()
   }
 
-  private fun onGenerateCommand(command: Map<String, Any>) {
-    if (mPrinter == null) {
+  private fun onCancelDiscovery(result: Result) {
+    mainHandler.post {
+      finishDiscovery()
+      stopDiscoverySdk()
+      result.success(EpsonEposPrinterResult("onCancelDiscovery", true).toJSON())
+    }
+  }
+
+  /** Main thread only. Stops the SDK discovery and replies to a pending onDiscovery, if any. */
+  private fun finishDiscovery() {
+    val pending = pendingDiscovery ?: return
+    pendingDiscovery = null
+    mainHandler.removeCallbacks(pending.finish)
+    stopDiscoverySdk()
+    val found = synchronized(discovered) { ArrayList(discovered.values) }
+    pending.result.success(EpsonEposPrinterResult(pending.type, true, "Successfully!", found).toJSON())
+  }
+
+  private fun stopDiscoverySdk() {
+    // Discovery.stop() throws ERR_PROCESSING while the SDK is busy; retry briefly.
+    repeat(20) {
+      try {
+        Discovery.stop()
+        return
+      } catch (e: Epos2Exception) {
+        when (e.errorStatus) {
+          Epos2Exception.ERR_PROCESSING -> Thread.sleep(50)
+          else -> return // ERR_ILLEGAL: discovery wasn't running.
+        }
+      }
+    }
+  }
+
+  private val discoveryListener = DiscoveryListener { deviceInfo: DeviceInfo? ->
+    if (deviceInfo == null || deviceInfo.deviceName.isNullOrEmpty()) return@DiscoveryListener
+    Log.d(TAG, "Found: ${deviceInfo.deviceName} ${deviceInfo.target}")
+    val printer = EpsonEposPrinterInfo(
+      deviceInfo.ipAddress,
+      deviceInfo.bdAddress,
+      deviceInfo.macAddress,
+      deviceInfo.deviceName,
+      deviceInfo.deviceType.toString(),
+      deviceInfo.deviceType.toString(),
+      deviceInfo.target
+    )
+    // Key by target: it is unique across TCP, BT and USB (ipAddress is null for BT/USB).
+    val key = deviceInfo.target ?: "${deviceInfo.deviceName}|${deviceInfo.macAddress}|${deviceInfo.bdAddress}"
+    synchronized(discovered) { discovered[key] = printer }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Printing (runs on printerExecutor)
+  // ---------------------------------------------------------------------------
+
+  private fun onPrint(call: MethodCall, result: Result) {
+    val type = call.argument<String>("type") ?: ""
+    val series = call.argument<String>("series") ?: ""
+    val target = call.argument<String>("target")
+    val commands = call.argument<List<Map<String, Any?>>>("commands") ?: emptyList()
+    val respType = "onPrint$type"
+
+    if (target.isNullOrEmpty()) {
+      result.success(EpsonEposPrinterResult(respType, false, "Missing printer target.").toJSON())
       return
     }
-    Log.d(logTag, "onGenerateCommand: $command")
-    val textData = StringBuilder()
 
-    var commandId: String = command["id"] as String
-    if (!commandId.isNullOrEmpty()) {
-      var commandValue = command["value"]
+    val printer = Printer(EpsonMappings.seriesToConstant(series), Printer.MODEL_ANK, context)
+    val latch = CountDownLatch(1)
+    var receiveCode = Epos2CallbackCode.CODE_ERR_FAILURE
+    var receiveStatus: PrinterStatusInfo? = null
+    printer.setReceiveEventListener { _, code, status, _ ->
+      receiveCode = code
+      receiveStatus = status
+      latch.countDown()
+    }
 
-      when (commandId) {
-
-        "appendText" -> {
-          Log.d(logTag, "appendText: $commandValue")
-          mPrinter!!.addText(commandValue.toString());
-        }
-
-        "printRawData" -> {
-          try{
-          Log.d(logTag, "printRawData")
-          mPrinter!!.addCommand( commandValue as ByteArray)
-          } catch (e: Exception) {
-            Log.e(logTag, "onGenerateCommand Error" + e.localizedMessage)
-          }
-        }
-
-        "addImage" -> {
-          try {
-            var width: Int = command["width"] as Int
-            var height: Int = command["height"] as Int
-            var posX: Int = command["posX"] as Int
-            var posY: Int = command["posY"] as Int
-            val bitmap: Bitmap? = convertBase64toBitmap(commandValue as String)
-            Log.d(logTag, "appendBitmap: $width x $height $posX $posY bitmap $bitmap")
-            Printer.SETTING_PAPERWIDTH_80_0
-            mPrinter!!.addImage(
-              bitmap,
-              posX,
-              posY,
-              width,
-              height,
-              Printer.COLOR_1,
-              Printer.MODE_MONO,
-              Printer.HALFTONE_DITHER,
-              1.0,
-              Printer.COMPRESS_AUTO
-            )
-          } catch (e: Exception) {
-            Log.e(logTag, "onGenerateCommand Error" + e.localizedMessage)
-          }
-        }
-        "addFeedLine" -> {
-          mPrinter!!.addFeedLine(commandValue as Int)
-        }
-        "addCut" -> {
-          when (commandValue.toString()) {
-            "CUT_FEED" -> {
-              mPrinter!!.addCut(Printer.CUT_FEED)
-            }
-            "CUT_NO_FEED" -> {
-              mPrinter!!.addCut(Printer.CUT_NO_FEED)
-            }
-            "CUT_RESERVE" -> {
-              mPrinter!!.addCut(Printer.CUT_RESERVE)
-            }
-            else -> {
-              mPrinter!!.addCut(Printer.PARAM_DEFAULT)
-            }
-          }
-        }
-        "addLineSpace" -> {
-          mPrinter!!.addFeedLine(commandValue as Int)
-        }
-        "addTextAlign" -> {
-          when (commandValue.toString()) {
-            "LEFT" -> {
-              mPrinter!!.addTextAlign(Printer.ALIGN_LEFT)
-            }
-            "CENTER" -> {
-              mPrinter!!.addTextAlign(Printer.ALIGN_CENTER)
-            }
-            "RIGHT" -> {
-              mPrinter!!.addTextAlign(Printer.ALIGN_RIGHT)
-            }
-            else -> {
-              mPrinter!!.addTextAlign(Printer.PARAM_DEFAULT)
-            }
-          }
-        }
-        "addTextFont" -> {
-          when (commandValue.toString()) {
-            "FONT_A" -> {
-              mPrinter!!.addTextFont(Printer.FONT_A)
-            }
-            "FONT_B" -> {
-              mPrinter!!.addTextFont(Printer.FONT_B)
-            }
-            "FONT_C" -> {
-              mPrinter!!.addTextFont(Printer.FONT_C)
-            }
-            "FONT_D" -> {
-              mPrinter!!.addTextFont(Printer.FONT_D)
-            }
-            "FONT_E" -> {
-              mPrinter!!.addTextFont(Printer.FONT_E)
-            }
-          }
-        }
-        "addTextSmooth" -> {
-          if (commandValue as Boolean) {
-              mPrinter!!.addTextSmooth(Printer.TRUE)
-          } else {
-              mPrinter!!.addTextSmooth(Printer.FALSE)
-          }
-        }
-        "addTextSize" -> {
-            val width = command["width"] as Int
-            val height = command["height"] as Int
-            Log.d(logTag, "setTextSize: width: $width, height: $height")
-            mPrinter!!.addTextSize(width, height)
-        }
-        "addTextStyle" -> {
-          val reverse = command["reverse"] as Boolean?
-          val ul = command["ul"] as Boolean?
-          val em = command["em"] as Boolean?
-          val color = command["color"] as String?
-
-          val reverseValue = if (reverse != null) {
-            if (reverse) {
-              Printer.TRUE
-            } else
-              Printer.FALSE
-          } else {
-            Printer.PARAM_DEFAULT
-          }
-
-          val ulValue = if (ul != null) {
-            if (ul) {
-              Printer.TRUE
-            } else
-              Printer.FALSE
-          } else {
-            Printer.PARAM_DEFAULT
-          }
-
-          val emValue = if (em != null) {
-            if (em) {
-              Printer.TRUE
-            } else
-              Printer.FALSE
-          } else {
-            Printer.PARAM_DEFAULT
-          }
-
-          val colorValue = when(color) {
-            "COLOR_NONE" -> Printer.COLOR_NONE
-            "COLOR_1" -> Printer.COLOR_1
-            "COLOR_2" -> Printer.COLOR_2
-            "COLOR_3" -> Printer.COLOR_3
-            "COLOR_4" -> Printer.COLOR_4
-            else -> Printer.PARAM_DEFAULT
-          }
-
-          mPrinter!!.addTextStyle(reverseValue, ulValue, emValue, colorValue)
-        }
+    try {
+      try {
+        printer.connect(target, Printer.PARAM_DEFAULT)
+      } catch (e: Epos2Exception) {
+        Log.e(TAG, "Connect error ${errorName(e.errorStatus)}", e)
+        result.success(
+          EpsonEposPrinterResult(respType, false, connectErrorMessage(e.errorStatus)).toJSON()
+        )
+        return
       }
+
+      try {
+        commands.forEach { addCommand(printer, it) }
+      } catch (e: Exception) {
+        Log.e(TAG, "Invalid print command", e)
+        result.success(EpsonEposPrinterResult(respType, false, "Invalid print command: ${e.message}").toJSON())
+        return
+      }
+
+      try {
+        printer.sendData(Printer.PARAM_DEFAULT)
+      } catch (e: Epos2Exception) {
+        Log.e(TAG, "sendData error ${errorName(e.errorStatus)}", e)
+        result.success(
+          EpsonEposPrinterResult(respType, false, statusErrorMessage(printer.status, "sendData failed (${errorName(e.errorStatus)})")).toJSON()
+        )
+        return
+      }
+
+      // Wait for the printer to confirm the job (or report paper-out, cover-open, ...).
+      if (!latch.await(PRINT_CALLBACK_TIMEOUT_S, TimeUnit.SECONDS)) {
+        result.success(EpsonEposPrinterResult(respType, false, "Timed out waiting for the printer to confirm the print job.").toJSON())
+        return
+      }
+
+      if (receiveCode == Epos2CallbackCode.CODE_SUCCESS) {
+        result.success(EpsonEposPrinterResult(respType, true, "Printed $target $series").toJSON())
+      } else {
+        val msg = statusErrorMessage(receiveStatus, callbackCodeMessage(receiveCode))
+        result.success(EpsonEposPrinterResult(respType, false, msg).toJSON())
+      }
+    } finally {
+      disconnect(printer)
     }
   }
 
-  private fun getPrinterConstant(series: String): Int {
-    return when (series) {
-      "TM_M10" -> Printer.TM_M10
-      "TM_M30" -> Printer.TM_M30
-      "TM_M30II" -> Printer.TM_M30II
-      "TM_M30III" -> Printer.TM_M30III
-      "TM_M50" -> Printer.TM_M50
-      "TM_P20" -> Printer.TM_P20
-      "TM_P60" -> Printer.TM_P60
-      "TM_P60II" -> Printer.TM_P60II
-      "TM_P80" -> Printer.TM_P80
-      "TM_T20" -> Printer.TM_T20
-      "TM_T60" -> Printer.TM_T60
-      "TM_T70" -> Printer.TM_T70
-      "TM_T81" -> Printer.TM_T81
-      "TM_T82" -> Printer.TM_T82
-      "TM_T83" -> Printer.TM_T83
-      "TM_T83III" -> Printer.TM_T83III
-      "TM_T88" -> Printer.TM_T88
-      "TM_T90" -> Printer.TM_T90
-      "TM_T100" -> Printer.TM_T100
-      "TM_U220" -> Printer.TM_U220
-      "TM_U330" -> Printer.TM_U330
-      "TM_L90" -> Printer.TM_L90
-      "TM_H6000" -> Printer.TM_H6000
-      else -> 0
+  private fun getPrinterSetting(call: MethodCall, result: Result) {
+    val series = call.argument<String>("series") ?: ""
+    val target = call.argument<String>("target")
+    val respType = "getPrinterSetting"
+    if (target.isNullOrEmpty()) {
+      result.success(EpsonEposPrinterResult(respType, false, "Missing printer target.").toJSON())
+      return
+    }
+
+    val printer = Printer(EpsonMappings.seriesToConstant(series), Printer.MODEL_ANK, context)
+    try {
+      try {
+        printer.connect(target, Printer.PARAM_DEFAULT)
+      } catch (e: Epos2Exception) {
+        result.success(EpsonEposPrinterResult(respType, false, connectErrorMessage(e.errorStatus)).toJSON())
+        return
+      }
+
+      val content = HashMap<String, Any?>()
+      for ((key, settingType) in listOf(
+        "paperWidth" to Printer.SETTING_PAPERWIDTH,
+        "printDensity" to Printer.SETTING_PRINTDENSITY,
+        "printSpeed" to Printer.SETTING_PRINTSPEED,
+      )) {
+        val latch = CountDownLatch(1)
+        var code = Epos2CallbackCode.CODE_ERR_FAILURE
+        var value: Int? = null
+        try {
+          printer.getPrinterSetting(Printer.PARAM_DEFAULT, settingType, object : PrinterSettingListener {
+            override fun onGetPrinterSetting(c: Int, type: Int, v: Int) {
+              code = c; value = v; latch.countDown()
+            }
+            override fun onSetPrinterSetting(c: Int) {}
+          })
+        } catch (e: Epos2Exception) {
+          Log.w(TAG, "getPrinterSetting($key) failed: ${errorName(e.errorStatus)}")
+          continue
+        }
+        if (latch.await(SETTING_CALLBACK_TIMEOUT_S, TimeUnit.SECONDS) && code == Epos2CallbackCode.CODE_SUCCESS) {
+          content[key] = if (settingType == Printer.SETTING_PAPERWIDTH) EpsonMappings.paperWidthFromSetting(value!!) else value
+        }
+      }
+      result.success(EpsonEposPrinterResult(respType, true, null, content).toJSON())
+    } finally {
+      disconnect(printer)
+    }
+  }
+
+  private fun setPrinterSetting(call: MethodCall, result: Result) {
+    val series = call.argument<String>("series") ?: ""
+    val target = call.argument<String>("target")
+    val paperWidth = call.argument<Number>("paper_width")?.toInt()
+    val printDensity = call.argument<Number>("print_density")?.toInt()
+    val printSpeed = call.argument<Number>("print_speed")?.toInt()
+    val respType = "setPrinterSetting"
+
+    if (target.isNullOrEmpty()) {
+      result.success(EpsonEposPrinterResult(respType, false, "Missing printer target.").toJSON())
+      return
+    }
+    val settings = HashMap<Int, Int>()
+    if (paperWidth != null) {
+      val pw = EpsonMappings.paperWidthToSetting(paperWidth)
+      if (pw == null) {
+        result.success(EpsonEposPrinterResult(respType, false, "Unsupported paper width: $paperWidth mm (use 58, 60, 70, 76 or 80).").toJSON())
+        return
+      }
+      settings[Printer.SETTING_PAPERWIDTH] = pw
+    }
+    // Density and speed are passed straight through as Printer.SETTING_PRINTDENSITY_* / SETTING_PRINTSPEED_* values.
+    if (printDensity != null) settings[Printer.SETTING_PRINTDENSITY] = printDensity
+    if (printSpeed != null) settings[Printer.SETTING_PRINTSPEED] = printSpeed
+    if (settings.isEmpty()) {
+      result.success(EpsonEposPrinterResult(respType, true, "Nothing to change.").toJSON())
+      return
+    }
+
+    val printer = Printer(EpsonMappings.seriesToConstant(series), Printer.MODEL_ANK, context)
+    try {
+      try {
+        printer.connect(target, Printer.PARAM_DEFAULT)
+      } catch (e: Epos2Exception) {
+        result.success(EpsonEposPrinterResult(respType, false, connectErrorMessage(e.errorStatus)).toJSON())
+        return
+      }
+      val latch = CountDownLatch(1)
+      var code = Epos2CallbackCode.CODE_ERR_FAILURE
+      try {
+        printer.setPrinterSetting(Printer.PARAM_DEFAULT, settings, object : PrinterSettingListener {
+          override fun onGetPrinterSetting(c: Int, type: Int, v: Int) {}
+          override fun onSetPrinterSetting(c: Int) {
+            code = c; latch.countDown()
+          }
+        })
+      } catch (e: Epos2Exception) {
+        result.success(EpsonEposPrinterResult(respType, false, "setPrinterSetting failed (${errorName(e.errorStatus)})").toJSON())
+        return
+      }
+      if (!latch.await(SETTING_CALLBACK_TIMEOUT_S, TimeUnit.SECONDS)) {
+        result.success(EpsonEposPrinterResult(respType, false, "Timed out waiting for the printer to apply settings.").toJSON())
+      } else if (code == Epos2CallbackCode.CODE_SUCCESS) {
+        result.success(EpsonEposPrinterResult(respType, true, "Settings applied.").toJSON())
+      } else {
+        result.success(EpsonEposPrinterResult(respType, false, callbackCodeMessage(code)).toJSON())
+      }
+    } finally {
+      disconnect(printer)
+    }
+  }
+
+  private fun disconnect(printer: Printer) {
+    try {
+      printer.clearCommandBuffer()
+      printer.setReceiveEventListener(null)
+      printer.disconnect()
+    } catch (e: Epos2Exception) {
+      // ERR_ILLEGAL when never connected; anything else is logged and ignored.
+      if (e.errorStatus != Epos2Exception.ERR_ILLEGAL) Log.w(TAG, "disconnect: ${errorName(e.errorStatus)}")
+    } catch (e: Exception) {
+      Log.w(TAG, "disconnect failed", e)
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Commands
+  // ---------------------------------------------------------------------------
+
+  /** Adds one command to the printer buffer. Throws on an invalid command so the job fails loudly. */
+  private fun addCommand(printer: Printer, command: Map<String, Any?>) {
+    val id = command["id"] as? String ?: throw IllegalArgumentException("command without id")
+    val value = command["value"]
+    when (id) {
+      "appendText" -> printer.addText(value.toString())
+      "printRawData" -> printer.addCommand(value as ByteArray)
+      "addImage" -> {
+        val bitmap = convertBase64toBitmap(value as String)
+          ?: throw IllegalArgumentException("addImage: could not decode image")
+        printer.addImage(
+          bitmap,
+          (command["posX"] as Number).toInt(),
+          (command["posY"] as Number).toInt(),
+          (command["width"] as Number).toInt(),
+          (command["height"] as Number).toInt(),
+          Printer.COLOR_1,
+          Printer.MODE_MONO,
+          Printer.HALFTONE_DITHER,
+          1.0,
+          Printer.COMPRESS_AUTO
+        )
+      }
+      "addFeedLine" -> printer.addFeedLine((value as Number).toInt())
+      "addLineSpace" -> printer.addLineSpace((value as Number).toInt())
+      "addCut" -> printer.addCut(EpsonMappings.cut(value?.toString()))
+      "addTextAlign" -> printer.addTextAlign(EpsonMappings.align(value?.toString()))
+      "addTextFont" -> printer.addTextFont(EpsonMappings.font(value?.toString()))
+      "addTextSmooth" -> printer.addTextSmooth(if (value as Boolean) Printer.TRUE else Printer.FALSE)
+      "addTextSize" -> printer.addTextSize(
+        (command["width"] as Number).toInt(),
+        (command["height"] as Number).toInt()
+      )
+      "addTextStyle" -> printer.addTextStyle(
+        EpsonMappings.tristate(command["reverse"] as Boolean?),
+        EpsonMappings.tristate(command["ul"] as Boolean?),
+        EpsonMappings.tristate(command["em"] as Boolean?),
+        EpsonMappings.color(command["color"] as String?)
+      )
+      else -> Log.w(TAG, "Ignoring unknown command: $id")
     }
   }
 
@@ -700,126 +467,70 @@ class EpsonEposPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     return BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.size)
   }
 
-  private fun printerStatusError(): String {
-    if (mPrinter == null) {
-      return getErrorMessage("");
-    }
-    var errorMes = "";
-    val status: PrinterStatusInfo? = mPrinter!!.status;
+  // ---------------------------------------------------------------------------
+  // Error messages
+  // ---------------------------------------------------------------------------
 
-    if (status?.online == Printer.FALSE){
-      errorMes = getErrorMessage("err_offline")
-    }
-
-    if (status?.connection == Printer.FALSE){
-      errorMes = getErrorMessage("err_no_response")
-    }
-
-    if (status?.coverOpen == Printer.TRUE){
-      errorMes = getErrorMessage("err_cover_open")
-    }
-
-    if (status?.paper == Printer.PAPER_EMPTY){
-      errorMes = getErrorMessage("err_receipt_end")
-    }
-
-    if (status?.paperFeed == Printer.TRUE || status?.panelSwitch == Printer.SWITCH_ON){
-      errorMes = getErrorMessage("err_paper_feed")
-    }
-
-    if (status?.errorStatus == Printer.UNRECOVER_ERR){
-      errorMes = getErrorMessage("err_unrecover")
-    }
-
-    if (status?.errorStatus == Printer.MECHANICAL_ERR || status?.errorStatus == Printer.AUTOCUTTER_ERR){
-      errorMes = getErrorMessage("err_autocutter")
-      errorMes = getErrorMessage("err_need_recover")
-    }
-
-    if (status?.errorStatus == Printer.AUTORECOVER_ERR){
-      if (status?.autoRecoverError == Printer.HEAD_OVERHEAT){
-        errorMes = getErrorMessage("err_overheat")
-        errorMes = getErrorMessage("err_head")
-      }
-      if (status?.autoRecoverError == Printer.MOTOR_OVERHEAT){
-        errorMes = getErrorMessage("err_overheat")
-        errorMes = getErrorMessage("err_motor")
-      }
-      if (status?.autoRecoverError == Printer.BATTERY_OVERHEAT){
-        errorMes = getErrorMessage("err_overheat")
-        errorMes = getErrorMessage("err_battery")
-      }
-      if (status?.autoRecoverError == Printer.WRONG_PAPER){
-        errorMes = getErrorMessage("err_wrong_paper")
-      }
-    }
-    if (status?.batteryLevel == Printer.BATTERY_LEVEL_0){
-      errorMes = getErrorMessage("err_battery_real_end")
-    }
-
-    if(errorMes == ""){
-      return getErrorMessage("");
-    }
-    return errorMes
+  private fun connectErrorMessage(errorStatus: Int): String = when (errorStatus) {
+    Epos2Exception.ERR_IN_USE -> "The printer is in use by another device. Please try again."
+    Epos2Exception.ERR_NOT_FOUND, Epos2Exception.ERR_CONNECT, Epos2Exception.ERR_TIMEOUT ->
+      "Can not connect to the printer. ${EpsonMappings.errorMessage("err_no_response")}"
+    else -> "Can not connect to the printer (${errorName(errorStatus)})."
   }
 
-  private fun getErrorMessage(errorKey: String, withNewLine: Boolean = true): String {
-    var errorMes = when (errorKey) {
-      "warn_receipt_near_end" -> {
-        "Roll paper is nearly empty."
-      }
-      "warn_battery_near_end" -> {
-        "Battery level of printer is low."
-      }
-      "err_no_response" -> {
-        "Please check the connection of the printer and the mobile terminal.\nConnection couldn't be established."
-      }
-      "err_cover_open" -> {
-        "Please close roll paper cover."
-      }
-      "err_receipt_end" -> {
-        "Please check roll paper."
-      }
-      "err_paper_feed" -> {
-        "Please release a paper feed switch."
-      }
-      "err_autocutter" -> {
-        "Please remove jammed paper and close roll paper cover.\nRemove any jammed paper or foreign substances in the printer, and then turn the printer off and turn the printer on again."
-      }
-      "err_need_recover" -> {
-        "Then, If the printer doesn\'t recover from error, please cycle the power switch."
-      }
-      "err_unrecover" -> {
-        "Please cycle the power switch of the printer.\nIf the same error occurs after the power is cycled, the printer may out of order."
-      }
-      "err_overheat" -> {
-        "Please wait until error LED of the printer turns off. "
-      }
-      "err_head" -> {
-        "Print head of printer is hot."
-      }
-      "err_motor" -> {
-        "Motor Driver IC of printer is hot."
-      }
-      "err_battery" -> {
-        "Battery of printer is hot."
-      }
-      "err_wrong_paper" -> {
-        "Please set correct roll paper."
-      }
-      "err_battery_real_end" -> {
-        "Please connect AC adapter or change the battery.\nBattery of printer is almost empty."
-      }
-      "err_offline" -> {
-        "Printer is offline."
-      }
-      else -> "Unknown error. Please check the power and communication status of the printer."
-    }
-    if (withNewLine) {
-      return "$errorMes\n"
-    }
-    return errorMes
+  private fun callbackCodeMessage(code: Int): String = when (code) {
+    Epos2CallbackCode.CODE_ERR_TIMEOUT -> "The printer did not respond in time."
+    Epos2CallbackCode.CODE_ERR_NOT_FOUND -> "The printer could not be found."
+    Epos2CallbackCode.CODE_ERR_COVER_OPEN -> EpsonMappings.errorMessage("err_cover_open")
+    Epos2CallbackCode.CODE_ERR_EMPTY -> EpsonMappings.errorMessage("err_receipt_end")
+    Epos2CallbackCode.CODE_ERR_AUTORECOVER -> EpsonMappings.errorMessage("err_overheat")
+    Epos2CallbackCode.CODE_ERR_CUTTER -> EpsonMappings.errorMessage("err_autocutter")
+    Epos2CallbackCode.CODE_ERR_MECHANICAL -> EpsonMappings.errorMessage("err_need_recover")
+    Epos2CallbackCode.CODE_ERR_UNRECOVERABLE -> EpsonMappings.errorMessage("err_unrecover")
+    Epos2CallbackCode.CODE_PRINTING -> "The printer is busy printing another job."
+    else -> "Print failed (callback code $code)."
   }
 
+  /** Combines every problem the status reports; falls back to [fallback] when it reports none. */
+  private fun statusErrorMessage(status: PrinterStatusInfo?, fallback: String): String {
+    val parts = EpsonMappings.statusErrorKeys(status).map { EpsonMappings.errorMessage(it) }
+    return if (parts.isEmpty()) fallback else parts.joinToString("\n")
+  }
 
+  private fun errorName(status: Int): String = when (status) {
+    Epos2Exception.ERR_PARAM -> "ERR_PARAM"
+    Epos2Exception.ERR_CONNECT -> "ERR_CONNECT"
+    Epos2Exception.ERR_TIMEOUT -> "ERR_TIMEOUT"
+    Epos2Exception.ERR_MEMORY -> "ERR_MEMORY"
+    Epos2Exception.ERR_ILLEGAL -> "ERR_ILLEGAL"
+    Epos2Exception.ERR_PROCESSING -> "ERR_PROCESSING"
+    Epos2Exception.ERR_NOT_FOUND -> "ERR_NOT_FOUND"
+    Epos2Exception.ERR_IN_USE -> "ERR_IN_USE"
+    Epos2Exception.ERR_TYPE_INVALID -> "ERR_TYPE_INVALID"
+    Epos2Exception.ERR_DISCONNECT -> "ERR_DISCONNECT"
+    Epos2Exception.ERR_UNSUPPORTED -> "ERR_UNSUPPORTED"
+    else -> "error $status"
+  }
+
+  /** Replies at most once, always on the main thread. */
+  private class SingleReplyResult(private val inner: Result) : Result {
+    private val replied = AtomicBoolean(false)
+    private val handler = Handler(Looper.getMainLooper())
+
+    private fun once(block: () -> Unit) {
+      if (replied.compareAndSet(false, true)) handler.post(block)
+      else Log.w(TAG, "Ignoring duplicate reply")
+    }
+
+    override fun success(result: Any?) = once { inner.success(result) }
+    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) =
+      once { inner.error(errorCode, errorMessage, errorDetails) }
+    override fun notImplemented() = once { inner.notImplemented() }
+  }
+
+  companion object {
+    private const val TAG = "Epson_ePOS"
+    private const val PRINT_CALLBACK_TIMEOUT_S = 60L
+    private const val SETTING_CALLBACK_TIMEOUT_S = 30L
+  }
 }

@@ -8,9 +8,9 @@ import 'helpers.dart';
 import 'models.dart';
 
 class EpsonEPOS {
-  static const MethodChannel _channel = const MethodChannel('epson_epos');
+  static const MethodChannel _channel = MethodChannel('epson_epos');
 
-  static EpsonEPOSHelper _eposHelper = EpsonEPOSHelper();
+  static final EpsonEPOSHelper _eposHelper = EpsonEPOSHelper();
 
   static bool _isPrinterPlatformSupport({bool throwError = false}) {
     if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) return true;
@@ -24,47 +24,46 @@ class EpsonEPOS {
   }
 
   Future<String> getPlatformVersion() async {
-    return '0.0.4';
+    return '0.1.0';
   }
 
+  /// Searches for printers. Returns when [timeout] elapses (default 7s, 1s for
+  /// USB) or when [onCancelDiscovery] is called, with whatever was found.
   static Future<List<EpsonPrinterModel>?> onDiscovery({
     EpsonEPOSPortType type = EpsonEPOSPortType.ALL,
+    Duration? timeout,
   }) async {
     if (!_isPrinterPlatformSupport(throwError: true)) return null;
     String printType = _eposHelper.getPortType(type);
-    final Map<String, dynamic> params = {"type": printType};
+    final Map<String, dynamic> params = {
+      "type": printType,
+      if (timeout != null) "timeout": timeout.inMilliseconds,
+    };
     String? rep = await _channel.invokeMethod('onDiscovery', params);
-    if (rep != null) {
-      try {
-        final response = EpsonPrinterResponse.fromRawJson(rep);
-        print(rep);
+    if (rep == null) return [];
 
-        List<dynamic>? prs = response.content;
-        if (prs != null && prs.length > 0) {
-          return prs.map((e) {
-            final modelName = e['model'];
-            final modelSeries = _eposHelper.getSeries(modelName);
-            return EpsonPrinterModel(
-              ipAddress: e['ipAddress'],
-              bdAddress: e['bdAddress'],
-              macAddress: e['macAddress'],
-              type: printType,
-              model: modelName,
-              series: modelSeries?.id,
-              target: e['target'],
-            );
-          }).toList();
-        }
-
-        if (prs == null) {
-          throw Exception(response.toRawJson());
-        }
-      } catch (e) {
-        // TODO: Not correct but helpful with debugging at the moment
-        throw Exception('$e --- $rep');
-      }
+    final response = EpsonPrinterResponse.fromRawJson(rep);
+    if (!response.success) {
+      throw PlatformException(
+        code: 'discoveryFailed',
+        message: response.message ?? 'Discovery failed',
+        details: rep,
+      );
     }
-    return [];
+    final List<dynamic> prs = response.content ?? const [];
+    return prs.map((e) {
+      final modelName = e['model'] ?? '';
+      final modelSeries = _eposHelper.getSeries(modelName);
+      return EpsonPrinterModel(
+        ipAddress: e['ipAddress'],
+        bdAddress: e['bdAddress'],
+        macAddress: e['macAddress'],
+        type: printType,
+        model: modelName,
+        series: modelSeries?.id,
+        target: e['target'],
+      );
+    }).toList();
   }
 
   static Future<dynamic> onCancelDiscovery() async {

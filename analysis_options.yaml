@@ -1,4 +1,14 @@
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
 include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    # Public enum values mirror the Epson SDK names (e.g. CUT_FEED); renaming would break the API.
+    constant_identifier_names: false
 
 # Additional information about this file can be found at
 # https://dart.dev/guides/language/analysis-options

@@ -148,16 +148,16 @@ class EpsonPrinterResponse {
 
   factory EpsonPrinterResponse.fromJson(Map<String, dynamic> json) =>
       EpsonPrinterResponse(
-        type: json["type"] == null ? null : json["type"],
-        success: json["success"] == null ? null : json["success"],
-        message: json["message"] == null ? null : json["message"],
-        content: json["content"] == null ? null : json["content"],
+        type: json["type"],
+        success: json["success"],
+        message: json["message"],
+        content: json["content"],
       );
 
   Map<String, dynamic> toJson() => {
         "type": type,
         "success": success,
-        "message": message == null ? null : message,
-        "content": content == null ? null : content,
+        "message": message,
+        "content": content,
       };
 }

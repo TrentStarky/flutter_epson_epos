@@ -23,10 +23,8 @@ class EpsonEPOSHelper {
     if (modelName.isEmpty) return null;
     EPSONSeries? series = epsonSeries
         .firstWhereOrNull((element) => element.models.contains(modelName));
-    if (series == null) {
-      series = epsonSeries.firstWhereOrNull((element) =>
-          element.models.contains(modelName.split('_')[0]));
-    }
+    series ??= epsonSeries.firstWhereOrNull(
+        (element) => element.models.contains(modelName.split('_')[0]));
     return series;
   }
 }

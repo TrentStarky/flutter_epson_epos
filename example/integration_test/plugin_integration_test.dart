@@ -15,11 +15,11 @@ import 'package:epson_epos/epson_epos.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('getPlatformVersion test', (WidgetTester tester) async {
-    final EpsonEpos plugin = EpsonEpos();
-    final String? version = await plugin.getPlatformVersion();
-    // The version string depends on the host platform running the test, so
-    // just assert that some non-empty string is returned.
-    expect(version?.isNotEmpty, true);
+  testWidgets('discovery returns a list (may be empty)', (tester) async {
+    final printers = await EpsonEPOS.onDiscovery(
+      type: EpsonEPOSPortType.TCP,
+      timeout: const Duration(seconds: 2),
+    );
+    expect(printers, isNotNull);
   });
 }

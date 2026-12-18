@@ -1,20 +1,22 @@
 name: epson_epos
 description: This plugin allows Flutter apps to discover printers and send data to EPSON ePOS.
-version: 0.0.3
-repository: https://github.com/ImTung/flutter_epson_epos
-homepage: https://github.com/ImTung/flutter_epson_epos
+version: 0.1.0
+repository: https://github.com/TrentStarky/flutter_epson_epos
+homepage: https://github.com/TrentStarky/flutter_epson_epos
 
 environment:
-  sdk: ">=3.9.0 <4.0.0"
-  flutter: 3.35.1
+  sdk: ^3.12.0
+  flutter: ">=3.44.0"
 
 dependencies:
   flutter:
     sdk: flutter
+  collection: ^1.18.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  flutter_lints: ^5.0.0
 
 flutter:
   plugin:

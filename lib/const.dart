@@ -12,10 +12,14 @@ final List<EPSONSeries> epsonSeries = [
   ]),
   EPSONSeries(id: "TM_M30III", models: ["TM-m30III"]),
   EPSONSeries(id: "TM_M50", models: ["TM-m50"]),
+  EPSONSeries(id: "TM_M50II", models: ["TM-m50II", "TM-m50II-H"]),
+  EPSONSeries(id: "TM_M55", models: ["TM-m55"]),
   EPSONSeries(id: "TM_P20", models: ["TM-P20"]),
+  EPSONSeries(id: "TM_P20II", models: ["TM-P20II"]),
   EPSONSeries(id: "TM_P60", models: ["TM-P60 (Receipt/Peeler)"]),
   EPSONSeries(id: "TM_P60II", models: ["TM-P60II (Receipt/Peeler)"]),
   EPSONSeries(id: "TM_P80", models: ["TM-P80"]),
+  EPSONSeries(id: "TM_P80II", models: ["TM-P80II"]),
   EPSONSeries(id: "TM_T20", models: [
     "TM-T20",
     "TM-T20II",
@@ -53,11 +57,14 @@ final List<EPSONSeries> epsonSeries = [
     "TM-T88V-DT",
     "TM-T88VI-DT2"
   ]),
+  EPSONSeries(id: "TM_T88VII", models: ["TM-T88VII"]),
   EPSONSeries(id: "TM_T90", models: ["TM-T90"]),
   EPSONSeries(id: "TM_T100", models: ["TM-T100"]),
   EPSONSeries(id: "TM_U220", models: ["TM-U220", "TM-U220-i"]),
+  EPSONSeries(id: "TM_U220II", models: ["TM-U220II"]),
   EPSONSeries(id: "TM_U330", models: ["TM-U330"]),
   EPSONSeries(id: "TM_L90", models: ["TM-L90"]),
+  EPSONSeries(id: "TM_L100", models: ["TM-L100"]),
   EPSONSeries(
       id: "TM_H6000", models: ["TM-H6000IV", "TM-H6000V", "TM-H6000IV-DT"]),
 ];

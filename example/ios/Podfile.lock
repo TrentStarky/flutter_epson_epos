@@ -1,28 +1,22 @@
 PODS:
-  - epson_epos (0.0.1):
+  - epson_epos (0.1.0):
     - Flutter
   - Flutter (1.0.0)
-  - integration_test (0.0.1):
-    - Flutter
 
 DEPENDENCIES:
   - epson_epos (from `.symlinks/plugins/epson_epos/ios`)
   - Flutter (from `Flutter`)
-  - integration_test (from `.symlinks/plugins/integration_test/ios`)
 
 EXTERNAL SOURCES:
   epson_epos:
     :path: ".symlinks/plugins/epson_epos/ios"
   Flutter:
     :path: Flutter
-  integration_test:
-    :path: ".symlinks/plugins/integration_test/ios"
 
 SPEC CHECKSUMS:
-  epson_epos: afd9fb6e768c13d9d553c6fd50d6b20c1e23f14f
-  Flutter: e0871f40cf51350855a761d2e70bf5af5b9b5de7
-  integration_test: 13825b8a9334a850581300559b8839134b124670
+  epson_epos: be7e9ed4f71edcec6c0c2dd0e5387a7b366402c0
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
 
-PODFILE CHECKSUM: 6e700dec67e6deac9b1c69bb14c49a2217a12d15
+PODFILE CHECKSUM: 0e780bb39b83157a252196dd74cd588abbbb1d7f
 
-COCOAPODS: 1.15.2
+COCOAPODS: 1.16.2

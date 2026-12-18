@@ -6,3 +6,6 @@
 .pub/
 
 build/
+*.iml
+android/.idea/
+android/.vscode/

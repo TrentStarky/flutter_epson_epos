@@ -56,6 +56,9 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig signingConfigs.debug
+            // Shrink like a production app, so the plugin's R8 keep rules are exercised.
+            minifyEnabled true
+            shrinkResources true
         }
     }
 }

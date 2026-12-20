@@ -1,114 +1,139 @@
 import 'package:epson_epos/epson_epos.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
-/// Smoke-test harness: discover printers, then print a test receipt.
-void main() => runApp(const MaterialApp(home: PrinterPage()));
+import 'display_tab.dart';
+import 'printer_tab.dart';
+import 'scanner_tab.dart';
 
-class PrinterPage extends StatefulWidget {
-  const PrinterPage({super.key});
+/// Example and smoke-test harness: one tab per kind of device.
+void main() => runApp(const ExampleApp());
+
+class ExampleApp extends StatelessWidget {
+  const ExampleApp({super.key});
 
   @override
-  State<PrinterPage> createState() => _PrinterPageState();
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'epson_epos example',
+        theme: ThemeData(colorSchemeSeed: Colors.indigo),
+        home: DefaultTabController(
+          length: 3,
+          child: Scaffold(
+            appBar: AppBar(
+              title: const Text('epson_epos example'),
+              bottom: const TabBar(tabs: [
+                Tab(icon: Icon(Icons.print), text: 'Printer'),
+                Tab(icon: Icon(Icons.tv), text: 'Display'),
+                Tab(icon: Icon(Icons.qr_code_scanner), text: 'Scanner'),
+              ]),
+            ),
+            body: const TabBarView(children: [PrinterTab(), DisplayTab(), ScannerTab()]),
+          ),
+        ),
+      );
 }
 
-class _PrinterPageState extends State<PrinterPage> {
-  EpsonEPOSPortType _portType = EpsonEPOSPortType.ALL;
-  List<EpsonPrinterModel> _printers = [];
-  bool _busy = false;
-  String _log = '';
+/// A busy flag and a log, shared by the tabs.
+mixin TabConsole<T extends StatefulWidget> on State<T> {
+  bool busy = false;
+  final List<String> log = [];
 
-  Future<void> _run(String label, Future<Object?> Function() action) async {
-    setState(() {
-      _busy = true;
-      _log = '$label…';
-    });
+  void say(String line) {
+    if (!mounted) return;
+    setState(() => log.insert(0, '${TimeOfDay.now().format(context)}  $line'));
+  }
+
+  /// Runs [action], logging its result or error.
+  Future<void> run(String label, Future<Object?> Function() action) async {
+    setState(() => busy = true);
     try {
       final result = await action();
-      setState(() => _log = '$label: $result');
+      say(result == null ? '$label: done' : '$label: $result');
     } catch (e) {
-      setState(() => _log = '$label failed: $e');
+      say('$label failed: $e');
     } finally {
-      setState(() => _busy = false);
+      if (mounted) setState(() => busy = false);
     }
   }
 
-  Future<void> _discover() => _run('Discover', () async {
-        final found = await EpsonEPOS.onDiscovery(type: _portType) ?? [];
-        setState(() => _printers = found);
-        return '${found.length} printer(s)';
-      });
+  Widget logView() => Expanded(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          children: [for (final line in log) Text(line, style: const TextStyle(fontFamily: 'monospace', fontSize: 12))],
+        ),
+      );
+}
 
-  Future<void> _print(EpsonPrinterModel printer) => _run('Print', () {
-        final c = EpsonEPOSCommand();
-        return EpsonEPOS.onPrint(printer, [
-          c.addTextAlign(EpsonEPOSTextAlign.CENTER),
-          c.addTextStyle(bold: true),
-          c.addTextSize(2, 2),
-          c.append('epson_epos\n'),
-          c.addTextSize(1, 1),
-          c.addTextStyle(bold: false),
-          c.append('Test receipt\n${DateTime.now()}\n'),
-          c.addTextAlign(EpsonEPOSTextAlign.LEFT),
-          c.append('Model:  ${printer.model}\n'),
-          c.append('Series: ${printer.series}\n'),
-          c.append('Target: ${printer.target}\n'),
-          c.addFeedLine(3),
-          c.addCut(EpsonEPOSCut.CUT_FEED),
-        ]);
-      });
+/// Discovers devices of [deviceType] and lets the user pick one.
+class DevicePicker extends StatefulWidget {
+  const DevicePicker({super.key, required this.deviceType, required this.onPick, this.enabled = true});
+
+  final EpsonDeviceType? deviceType;
+  final ValueChanged<EpsonDevice> onPick;
+  final bool enabled;
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('epson_epos example')),
-      body: Column(
+  State<DevicePicker> createState() => _DevicePickerState();
+}
+
+class _DevicePickerState extends State<DevicePicker> {
+  EpsonPortType _portType = EpsonPortType.all;
+  List<EpsonDevice> _found = [];
+  bool _searching = false;
+  bool _searched = false;
+  String? _error;
+
+  Future<void> _discover() async {
+    setState(() {
+      _searching = true;
+      _error = null;
+    });
+    try {
+      final found = await EpsonEpos.discover(portType: _portType, deviceType: widget.deviceType);
+      setState(() {
+        _found = found;
+        _searched = true;
+      });
+    } catch (e) {
+      setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
             padding: const EdgeInsets.all(12),
-            child: Row(
+            child: Wrap(
+              spacing: 12,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                DropdownButton<EpsonEPOSPortType>(
+                DropdownButton<EpsonPortType>(
                   value: _portType,
-                  items: EpsonEPOSPortType.values
-                      .map((t) => DropdownMenuItem(value: t, child: Text(t.name)))
-                      .toList(),
-                  onChanged: _busy ? null : (t) => setState(() => _portType = t!),
+                  items: [
+                    for (final t in [EpsonPortType.all, EpsonPortType.tcp, EpsonPortType.bluetooth, EpsonPortType.usb])
+                      DropdownMenuItem(value: t, child: Text(t.name)),
+                  ],
+                  onChanged: _searching ? null : (t) => setState(() => _portType = t!),
                 ),
-                const SizedBox(width: 12),
-                FilledButton(
-                  onPressed: _busy ? null : _discover,
-                  child: const Text('Discover'),
-                ),
-                const SizedBox(width: 12),
-                OutlinedButton(
-                  onPressed: () => EpsonEPOS.onCancelDiscovery(),
-                  child: const Text('Cancel'),
-                ),
+                FilledButton(onPressed: _searching ? null : _discover, child: const Text('Discover')),
+                OutlinedButton(onPressed: _searching ? EpsonEpos.stopDiscovery : null, child: const Text('Stop')),
               ],
             ),
           ),
-          if (_busy) const LinearProgressIndicator(),
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Text(_log),
-          ),
-          Expanded(
-            child: ListView(
-              children: [
-                for (final p in _printers)
-                  ListTile(
-                    title: Text(p.model ?? 'Unknown model'),
-                    subtitle: Text('${p.series ?? 'unknown series'} • ${p.target}'),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.print),
-                      onPressed: _busy || p.series == null ? null : () => _print(p),
-                    ),
-                  ),
-              ],
+          if (_searching) const LinearProgressIndicator(),
+          if (_error != null) Padding(padding: const EdgeInsets.all(12), child: Text(_error!)),
+          if (_searched && !_searching && _error == null && _found.isEmpty)
+            const Padding(padding: EdgeInsets.all(12), child: Text('No devices found.')),
+          for (final d in _found)
+            ListTile(
+              dense: true,
+              title: Text(d.deviceName ?? 'Unknown model'),
+              subtitle: Text('${d.series?.sdkName ?? d.deviceType?.sdkName ?? '?'} • ${d.target}'),
+              trailing: TextButton(onPressed: widget.enabled ? () => widget.onPick(d) : null, child: const Text('Connect')),
             ),
-          ),
         ],
-      ),
-    );
-  }
+      );
 }

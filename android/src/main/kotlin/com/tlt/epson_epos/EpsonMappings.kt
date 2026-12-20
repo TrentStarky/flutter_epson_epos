@@ -1,99 +1,12 @@
 package com.tlt.epson_epos
 
+import com.epson.epos2.Epos2CallbackCode
+import com.epson.epos2.Epos2Exception
 import com.epson.epos2.printer.Printer
 import com.epson.epos2.printer.PrinterStatusInfo
 
-/** Pure mappings between the Dart API's strings and ePOS2 SDK constants. */
+/** The human-readable error messages. Pure, so unit-testable. */
 internal object EpsonMappings {
-
-  fun seriesToConstant(series: String): Int = when (series) {
-    "TM_M10" -> Printer.TM_M10
-    "TM_M30" -> Printer.TM_M30
-    "TM_M30II" -> Printer.TM_M30II
-    "TM_M30III" -> Printer.TM_M30III
-    "TM_M50" -> Printer.TM_M50
-    "TM_M50II" -> Printer.TM_M50II
-    "TM_M55" -> Printer.TM_M55
-    "TM_P20" -> Printer.TM_P20
-    "TM_P20II" -> Printer.TM_P20II
-    "TM_P60" -> Printer.TM_P60
-    "TM_P60II" -> Printer.TM_P60II
-    "TM_P80" -> Printer.TM_P80
-    "TM_P80II" -> Printer.TM_P80II
-    "TM_T20" -> Printer.TM_T20
-    "TM_T60" -> Printer.TM_T60
-    "TM_T70" -> Printer.TM_T70
-    "TM_T81" -> Printer.TM_T81
-    "TM_T82" -> Printer.TM_T82
-    "TM_T83" -> Printer.TM_T83
-    "TM_T83III" -> Printer.TM_T83III
-    "TM_T88" -> Printer.TM_T88
-    "TM_T88VII" -> Printer.TM_T88VII
-    "TM_T90" -> Printer.TM_T90
-    "TM_T90KP" -> Printer.TM_T90KP
-    "TM_T100" -> Printer.TM_T100
-    "TM_U220" -> Printer.TM_U220
-    "TM_U220II" -> Printer.TM_U220II
-    "TM_U330" -> Printer.TM_U330
-    "TM_L90" -> Printer.TM_L90
-    "TM_L90LFC" -> Printer.TM_L90LFC
-    "TM_L100" -> Printer.TM_L100
-    "TM_H6000" -> Printer.TM_H6000
-    else -> Printer.TM_M10 // Same as the previous fallback (0).
-  }
-
-  private val paperWidths = mapOf(
-    58 to Printer.SETTING_PAPERWIDTH_58_0,
-    60 to Printer.SETTING_PAPERWIDTH_60_0,
-    70 to Printer.SETTING_PAPERWIDTH_70_0,
-    76 to Printer.SETTING_PAPERWIDTH_76_0,
-    80 to Printer.SETTING_PAPERWIDTH_80_0,
-  )
-
-  /** Paper width in mm to the SDK setting value, or null if unsupported. */
-  fun paperWidthToSetting(mm: Int): Int? = paperWidths[mm]
-
-  /** SDK setting value to paper width in mm, or the raw value if unknown. */
-  fun paperWidthFromSetting(value: Int): Int =
-    paperWidths.entries.firstOrNull { it.value == value }?.key ?: value
-
-  fun cut(value: String?): Int = when (value) {
-    "CUT_FEED" -> Printer.CUT_FEED
-    "CUT_NO_FEED" -> Printer.CUT_NO_FEED
-    "CUT_RESERVE" -> Printer.CUT_RESERVE
-    else -> Printer.PARAM_DEFAULT
-  }
-
-  fun align(value: String?): Int = when (value) {
-    "LEFT" -> Printer.ALIGN_LEFT
-    "CENTER" -> Printer.ALIGN_CENTER
-    "RIGHT" -> Printer.ALIGN_RIGHT
-    else -> Printer.PARAM_DEFAULT
-  }
-
-  fun font(value: String?): Int = when (value) {
-    "FONT_A" -> Printer.FONT_A
-    "FONT_B" -> Printer.FONT_B
-    "FONT_C" -> Printer.FONT_C
-    "FONT_D" -> Printer.FONT_D
-    "FONT_E" -> Printer.FONT_E
-    else -> Printer.PARAM_DEFAULT
-  }
-
-  fun color(value: String?): Int = when (value) {
-    "COLOR_NONE" -> Printer.COLOR_NONE
-    "COLOR_1" -> Printer.COLOR_1
-    "COLOR_2" -> Printer.COLOR_2
-    "COLOR_3" -> Printer.COLOR_3
-    "COLOR_4" -> Printer.COLOR_4
-    else -> Printer.PARAM_DEFAULT
-  }
-
-  fun tristate(value: Boolean?): Int = when (value) {
-    true -> Printer.TRUE
-    false -> Printer.FALSE
-    null -> Printer.PARAM_DEFAULT
-  }
 
   /** Every error the status reports, most fundamental first. */
   fun statusErrorKeys(status: PrinterStatusInfo?): List<String> {
@@ -136,5 +49,31 @@ internal object EpsonMappings {
     "err_battery_real_end" -> "Please connect AC adapter or change the battery.\nBattery of printer is almost empty."
     "err_offline" -> "Printer is offline."
     else -> "Unknown error. Please check the power and communication status of the printer."
+  }
+
+  fun connectErrorMessage(errorStatus: Int): String = when (errorStatus) {
+    Epos2Exception.ERR_IN_USE -> "The printer is in use by another device. Please try again."
+    Epos2Exception.ERR_NOT_FOUND, Epos2Exception.ERR_CONNECT, Epos2Exception.ERR_TIMEOUT ->
+      "Can not connect to the printer. ${errorMessage("err_no_response")}"
+    else -> "Can not connect to the printer (${Consts.errorName(errorStatus)})."
+  }
+
+  fun callbackCodeMessage(code: Int): String = when (code) {
+    Epos2CallbackCode.CODE_ERR_TIMEOUT -> "The printer did not respond in time."
+    Epos2CallbackCode.CODE_ERR_NOT_FOUND -> "The printer could not be found."
+    Epos2CallbackCode.CODE_ERR_COVER_OPEN -> errorMessage("err_cover_open")
+    Epos2CallbackCode.CODE_ERR_EMPTY -> errorMessage("err_receipt_end")
+    Epos2CallbackCode.CODE_ERR_AUTORECOVER -> errorMessage("err_overheat")
+    Epos2CallbackCode.CODE_ERR_CUTTER -> errorMessage("err_autocutter")
+    Epos2CallbackCode.CODE_ERR_MECHANICAL -> errorMessage("err_need_recover")
+    Epos2CallbackCode.CODE_ERR_UNRECOVERABLE -> errorMessage("err_unrecover")
+    Epos2CallbackCode.CODE_PRINTING -> "The printer is busy printing another job."
+    else -> "Failed (${Consts.codeName(code)})."
+  }
+
+  /** Combines every problem the status reports; falls back to [fallback] when it reports none. */
+  fun statusErrorMessage(status: PrinterStatusInfo?, fallback: String): String {
+    val parts = statusErrorKeys(status).map { errorMessage(it) }
+    return if (parts.isEmpty()) fallback else parts.joinToString("\n")
   }
 }

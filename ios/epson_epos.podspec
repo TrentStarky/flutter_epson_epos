@@ -3,26 +3,25 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'epson_epos'
-  s.version          = '0.1.0'
-  s.summary          = 'Discover Epson ePOS printers and print to them.'
+  s.version          = '0.2.0'
+  s.summary          = 'Epson ePOS2 SDK for Flutter: printers, displays, scanners, cash changers and more.'
   s.description      = <<-DESC
-Flutter plugin wrapping the Epson ePOS2 SDK: printer discovery (TCP, Bluetooth, USB) and printing.
+Flutter plugin wrapping the Epson ePOS2 SDK: discovery (TCP, Bluetooth, USB), printing, status and
+management of printers, and customer displays, scanners, card readers, cash changers and CAT terminals.
                        DESC
   s.homepage         = 'https://github.com/TrentStarky/flutter_epson_epos'
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'TrentStarky' => 'https://github.com/TrentStarky' }
   s.source           = { :path => '.' }
-  s.source_files     = 'Classes/**/*'
-  # ePOS2.h is copied from libepos2.xcframework so Swift sees the SDK through the module's umbrella header.
-  s.public_header_files = 'Classes/**/*.h'
+  s.source_files     = 'epson_epos/Sources/epson_epos/**/*.swift'
   s.dependency 'Flutter'
   s.platform         = :ios, '13.0'
   s.swift_version    = '5.0'
-  s.static_framework = true
-  s.vendored_frameworks = 'libepos2.xcframework'
-  s.frameworks       = 'ExternalAccessory', 'CoreBluetooth'
-  s.libraries        = 'xml2'
-  s.resource_bundles = { 'epson_epos_privacy' => ['Resources/PrivacyInfo.xcprivacy'] }
+  # Swift Package Manager builds the same sources from epson_epos/Package.swift.
+  # Epson's dynamic framework (SDK 2.39+), imported in Swift as `libepos2`. CocoaPods embeds it in
+  # the app. It links ExternalAccessory, CoreBluetooth and libxml2 itself and carries Epson's privacy manifest.
+  s.vendored_frameworks = 'epson_epos/libepos2.xcframework'
+  s.resource_bundles = { 'epson_epos_privacy' => ['epson_epos/Sources/epson_epos/PrivacyInfo.xcprivacy'] }
 
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }
 end

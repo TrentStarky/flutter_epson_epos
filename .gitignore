@@ -9,3 +9,4 @@ build/
 *.iml
 android/.idea/
 android/.vscode/
+pubspec.lock
